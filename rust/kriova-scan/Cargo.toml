@@ -1,0 +1,23 @@
+[package]
+name = "kriova-scan"
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "kriovascan"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+memchr = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+# unwind supaya panik ditangkap di batas JNI, tidak menjatuhkan aplikasi
+panic = "unwind"
