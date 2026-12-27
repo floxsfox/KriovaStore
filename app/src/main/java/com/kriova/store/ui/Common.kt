@@ -99,7 +99,7 @@ fun FacetBackdrop(seed: String, modifier: Modifier = Modifier) {
     Canvas(modifier) {
         val w = size.width
         val h = size.height
-        fun face(color: Color, vararg points: Offset) {
+        fun face(color: Color, points: List<Offset>) {
             val path = Path().apply {
                 moveTo(points[0].x, points[0].y)
                 points.drop(1).forEach { lineTo(it.x, it.y) }
@@ -108,9 +108,9 @@ fun FacetBackdrop(seed: String, modifier: Modifier = Modifier) {
             drawPath(path, color)
         }
         drawRect(c[0])
-        face(c[1], Offset(w * 0.48f, 0f), Offset(w, 0f), Offset(w, h * 0.62f), Offset(w * 0.7f, h * 0.4f))
-        face(c[2], Offset(w * 0.7f, h * 0.4f), Offset(w, h * 0.62f), Offset(w, h), Offset(w * 0.55f, h))
-        face(c[1].copy(alpha = 0.45f), Offset(0f, h * 0.35f), Offset(w * 0.3f, h), Offset(0f, h))
+        face(c[1], listOf(Offset(w * 0.48f, 0f), Offset(w, 0f), Offset(w, h * 0.62f), Offset(w * 0.7f, h * 0.4f)))
+        face(c[2], listOf(Offset(w * 0.7f, h * 0.4f), Offset(w, h * 0.62f), Offset(w, h), Offset(w * 0.55f, h)))
+        face(c[1].copy(alpha = 0.45f), listOf(Offset(0f, h * 0.35f), Offset(w * 0.3f, h), Offset(0f, h)))
     }
 }
 
