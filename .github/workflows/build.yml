@@ -1,0 +1,207 @@
+name: Build Kriova Store
+
+# Cara pakai:
+#  1. Taruh file ini di .github/workflows/build.yml.
+#  2. Unggah zip proyek ke akar repo (atau folder "upload/"). Workflow membuka zip itu, menaruh source-nya
+#     langsung di repo, menghapus zip-nya, lalu build.
+#  3. Untuk update, cukup unggah zip baru. Hanya berkas yang isinya berubah yang diganti.
+# Hasil build: satu APK di halaman Releases.
+
+on:
+  push:
+    branches: ["main", "master"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  unpack:
+    name: Buka zip
+    if: ${{ github.ref_type == 'branch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Buka dan sinkronkan zip
+        env:
+          AKTOR: ${{ github.actor }}
+          CABANG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob nocaseglob
+          zips=( *.zip upload/*.zip )
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "Tidak ada zip baru; langsung build."
+            exit 0
+          fi
+
+          # yang paling lama diunggah diproses dulu, jadi zip terbaru menang
+          sorted=$(for z in "${zips[@]}"; do echo "$(git log -1 --format=%ct -- "$z" 2>/dev/null || echo 0) $z"; done | sort -n | cut -d' ' -f2-)
+
+          git config user.name "$AKTOR"
+          git config user.email "${AKTOR}@users.noreply.github.com"
+
+          while IFS= read -r z; do
+            [ -n "$z" ] || continue
+            echo "Membuka: $z"
+            tmp=$(mktemp -d)
+            unzip -q -o "$z" -d "$tmp" -x '__MACOSX/*' '*/.DS_Store'
+
+            # akar proyek = folder yang berisi settings.gradle(.kts)
+            root=$(find "$tmp" -maxdepth 3 -name 'settings.gradle*' -printf '%h\n' | head -n 1)
+            penuh="ya"
+            if [ -z "$root" ]; then
+              penuh="tidak"
+              root="$tmp"
+              if [ "$(ls -A "$tmp" | wc -l)" = "1" ] && [ -d "$tmp/$(ls -A "$tmp")" ]; then
+                root="$tmp/$(ls -A "$tmp")"
+              fi
+            fi
+
+            # --checksum: hanya berkas yang isinya berbeda yang ditulis ulang.
+            # .github/workflows tidak disentuh (token bawaan tidak boleh mengubah workflow).
+            rsync -rlt --checksum \
+              --exclude='.git/' --exclude='.github/workflows/' --exclude='upload/' --exclude='*.zip' \
+              --exclude='.gradle/' --exclude='build/' --exclude='local.properties' \
+              "$root"/ ./
+
+            # Zip proyek penuh: buang source lama yang sudah tidak ada, hanya di app/src dan rust.
+            if [ "$penuh" = "ya" ] && [ -f "$root/app/src/main/AndroidManifest.xml" ]; then
+              for d in app/src rust; do
+                if [ -d "$root/$d" ]; then
+                  rsync -rlt --checksum --delete --exclude='target/' --exclude='jniLibs/' "$root/$d/" "./$d/"
+                fi
+              done
+            fi
+
+            git rm -f --quiet -- "$z"
+            rm -rf "$tmp"
+          done <<< "$sorted"
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Tidak ada perubahan source."
+          else
+            n=$(git diff --cached --name-only | wc -l)
+            git commit -q -m "Perbarui source ($n berkas)"
+            git push origin "HEAD:${CABANG}"
+          fi
+
+  build:
+    name: Build dan rilis APK
+    needs: unpack
+    # tetap jalan untuk tag dan saat unpack dilewati
+    if: ${{ always() && (needs.unpack.result == 'success' || needs.unpack.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout (versi terbaru setelah zip dibuka)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_type == 'branch' && github.ref_name || github.ref }}
+
+      - name: Periksa source
+        id: cek
+        run: |
+          if [ -f settings.gradle.kts ] && [ -f app/build.gradle.kts ]; then
+            echo "ada=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ada=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Belum ada source. Unggah zip proyek ke repo, nanti build jalan sendiri."
+          fi
+
+      - name: Set up JDK 21
+        if: steps.cek.outputs.ada == 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        if: steps.cek.outputs.ada == 'true'
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          build-root-directory: .
+
+      - name: Siapkan Android SDK (lisensi + platform 37)
+        if: steps.cek.outputs.ada == 'true'
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          PKG=$("$SDKM" --list 2>/dev/null | grep -oE 'platforms;android-37[0-9.]*' | sort -u | head -n 1 || true)
+          if [ -n "$PKG" ]; then yes | "$SDKM" "$PKG" > /dev/null || true; fi
+
+      - name: Siapkan Rust untuk Android
+        if: steps.cek.outputs.ada == 'true'
+        run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Uji dan build pemindai APK (Rust)
+        if: steps.cek.outputs.ada == 'true'
+        working-directory: rust/kriova-scan
+        run: |
+          cargo test --release
+          # halaman memori 16 KB (perangkat Android baru)
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+          cargo ndk -t arm64-v8a -t armeabi-v7a -P 29 -o "$GITHUB_WORKSPACE/app/src/main/jniLibs" build --release
+          ls -lhR "$GITHUB_WORKSPACE/app/src/main/jniLibs"
+
+      - name: Siapkan kunci tanda tangan
+        if: steps.cek.outputs.ada == 'true'
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::warning::Secret KEYSTORE_BASE64 belum diisi. APK ditandatangani dengan kunci debug sementara, jadi pembaruan berikutnya akan bentrok. Isi 4 secret sesuai README."
+            exit 0
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | tr -d ' \r\n\t' | base64 -d > "$RUNNER_TEMP/release.keystore"
+          if ! keytool -list -keystore "$RUNNER_TEMP/release.keystore" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null; then
+            echo "::error::Kunci tidak bisa dibuka. Periksa isi KEYSTORE_BASE64, KEYSTORE_PASSWORD, dan KEY_ALIAS."
+            exit 1
+          fi
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+
+      - name: Build APK rilis
+        if: steps.cek.outputs.ada == 'true'
+        run: |
+          chmod +x gradlew
+          ./gradlew --console=plain assembleRelease
+
+      - name: Siapkan satu APK
+        if: steps.cek.outputs.ada == 'true'
+        id: apk
+        run: |
+          VERSION=$(grep -oE 'versionName = "[^"]+"' app/build.gradle.kts | head -n 1 | cut -d'"' -f2)
+          mkdir -p dist
+          cp app/build/outputs/apk/release/*.apk "dist/KriovaStore-$VERSION.apk"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          ls -lh dist
+
+      - name: Publikasikan ke Releases
+        if: steps.cek.outputs.ada == 'true'
+        run: |
+          VERSION="${{ steps.apk.outputs.version }}"
+          TAG="v$VERSION"
+          FILE="dist/KriovaStore-$VERSION.apk"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$FILE" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "$FILE" --repo "$GITHUB_REPOSITORY" --target "$(git rev-parse HEAD)" --title "Kriova Store $VERSION" --notes "Kriova Store $VERSION" --latest
+          fi
